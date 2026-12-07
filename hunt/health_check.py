@@ -269,11 +269,7 @@ class HealthCheckMixin:
 
     async def _revalidate_one(self, r: ProxyRating, sem, lock, ctx: _HealthContext):
         async with sem:
-            results = await asyncio.gather(
-                asyncio.create_task(self._check_proxy(r.address)),
-                asyncio.create_task(self._check_ssl(r.address)),
-                return_exceptions=True,
-            )
+            results = await self._gather_health_results(r)
             merged = self._merge_check_results(list(results) + [{}], r.address)
             ok, country, supports_connect, mitm_suspect, egress, listen, http_latency, cc, ssl_ok, _, _ = (
                 merged["ok"], merged["country"], merged["supports_connect"],

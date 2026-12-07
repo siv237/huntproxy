@@ -23,6 +23,16 @@ class _ValidationContext:
 class CheckValidationMixin(CheckValidationHelpersMixin):
     _SOCKS_PORTS = frozenset({1080, 10808, 9050, 4145})
 
+    def _check_pair_timeout(self) -> float:
+        """Hard cap for one _check_proxy/_check_ssl pair.
+
+        Without it a single hung await (e.g. wait_closed on a dead
+        connection) parks the worker inside the semaphore forever and
+        starves every later sweep.  The slowest bounded path is the MITM
+        multi-target probe (~3 targets x connect+handshake+TLS).
+        """
+        return max(180.0, self.effective_timeout * 12)
+
     def _detect_protocol(self, addr: str) -> str:
         try:
             p = int(addr.rsplit(":", 1)[1])
@@ -116,27 +126,32 @@ class CheckValidationMixin(CheckValidationHelpersMixin):
         skip_task = asyncio.ensure_future(self._skip_event.wait())
         complete_task = asyncio.ensure_future(complete.wait())
         overall_timeout = total * (self.effective_timeout + 10) // max(1, self.parallel) + 60
-        done, _pending = await asyncio.wait(
-            {complete_task, skip_task}, timeout=overall_timeout,
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if skip_task in done and complete_task not in done:
+        try:
+            done, _pending = await asyncio.wait(
+                {complete_task, skip_task}, timeout=overall_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if skip_task in done and complete_task not in done:
+                self._reset_skip()
+                self._emit("Validation skipped by user", "warn")
+            elif complete_task not in done:
+                self._emit("Validation timed out, cancelling stuck tasks", "warn")
+            else:
+                skip_task.cancel()
+        finally:
+            # Workers must die with their run.  A worker that outlives the
+            # validation (outer cancellation, e.g. hunt cancel) keeps the
+            # run's semaphore permits and freezes every later sweep.
             for w in workers:
                 w.cancel()
+            for t in (skip_task, complete_task):
+                if not t.done():
+                    t.cancel()
             try:
-                await asyncio.gather(*workers, return_exceptions=True)
-            except Exception:
-                logger.debug("suppressed", exc_info=True)
-            self._reset_skip()
-            self._emit("Validation skipped by user", "warn")
-        elif complete_task not in done:
-            for w in workers:
-                w.cancel()
-            self._emit("Validation timed out, cancelling stuck tasks", "warn")
-        else:
-            skip_task.cancel()
-            try:
-                await asyncio.gather(*workers, return_exceptions=True)
+                # Bounded: a worker stuck in an uncancellable await (e.g.
+                # start_tls over a dying tunnel) must not wedge the caller —
+                # the scheduler internet gate awaits this on every flap.
+                await asyncio.wait(workers, timeout=10)
             except Exception:
                 logger.debug("suppressed", exc_info=True)
         self._save_state()
@@ -162,11 +177,15 @@ class CheckValidationMixin(CheckValidationHelpersMixin):
                         await self._pause_event.wait()
                         continue
                     self._active_checks[wid] = {"addr": addr, "step": "connect", "started": time.time(), "protocol": _proto}
-                    results = await asyncio.gather(
+                    pair = asyncio.gather(
                         asyncio.create_task(self._check_proxy(addr)),
                         asyncio.create_task(self._check_ssl(addr)),
                         return_exceptions=True,
                     )
+                    try:
+                        results = await asyncio.wait_for(pair, timeout=self._check_pair_timeout())
+                    except asyncio.TimeoutError:
+                        results = [asyncio.TimeoutError(), asyncio.TimeoutError()]
                     merged = self._merge_check_results(list(results) + [{}], addr)
                     if merged["fast_fail"] and not merged["ok"] and not merged["ssl_ok"]:
                         if await self._handle_fast_fail(addr, lock, ctx, counted):

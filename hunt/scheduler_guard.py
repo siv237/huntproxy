@@ -66,7 +66,9 @@ class SchedulerGuardMixin:
             if not t.done():
                 t.cancel()
         if running:
-            await asyncio.gather(*running.values(), return_exceptions=True)
+            # Bounded: one uncancellable task must not wedge bulk cancel
+            # (manual hunt start depends on it completing).
+            await asyncio.wait(list(running.values()), timeout=30)
         self._running_tasks.clear()
         now = time.time()
         for entry in self._schedules.values():
@@ -90,7 +92,9 @@ class SchedulerGuardMixin:
             if not t.done():
                 t.cancel()
         if running:
-            await asyncio.gather(*running.values(), return_exceptions=True)
+            # Bounded: the gate runs inside the scheduler tick — an
+            # uncancellable task must not stop the whole loop.
+            await asyncio.wait(list(running.values()), timeout=30)
             for tt in running:
                 self._running_tasks.pop(tt, None)
         return list(running.keys())

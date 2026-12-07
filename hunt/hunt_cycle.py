@@ -86,6 +86,13 @@ class HuntCycleMixin:
         self.phase_started = time.time()
         self._emit("Initial validation done. Starting health-check loop", "info")
 
+    def _reset_internet_suspect(self, reason: str) -> None:
+        self._internet_suspect = False
+        self._fail_streak = 0
+        self._check_streak = 0
+        self._pause_event.set()
+        self._emit(reason, "warn")
+
     async def _auto_pause_if_internet_down(self):
             self._internet_suspect = True
             # Clear the pause event synchronously (no await in between) so that
@@ -94,15 +101,28 @@ class HuntCycleMixin:
             # starved and the canary below can never resolve -> permanent hang.
             self._pause_event.clear()
             self._emit("Suspect internet down (%d/%d fast fails) — checking canary..." % (self._fail_streak, self._check_streak), "warn")
+            resolved = False
             try:
-                alive = await self.is_internet_alive()
-                if not alive:
-                    self.pause_hunt(manual=False)
+                try:
+                    alive = await self.is_internet_alive()
+                except Exception:
+                    alive = False
+                if alive:
+                    resolved = True
+                    self._reset_internet_suspect("Canary OK — failures are proxy issues, not internet")
+                elif self.pause_hunt(manual=False):
+                    resolved = True
                 else:
-                    self._internet_suspect = False
-                    self._fail_streak = 0
-                    self._check_streak = 0
-                    self._pause_event.set()
-                    self._emit("Canary OK — failures are proxy issues, not internet", "info")
-            except Exception:
-                self.pause_hunt(manual=False)
+                    # No live hunt cycle to pause (scheduled check): the
+                    # scheduler's internet gate already stops checks while
+                    # offline, and nothing outside a hunt cycle would ever
+                    # clear the suspect flag — leaving it set parks every
+                    # worker on _pause_event forever.
+                    resolved = True
+                    self._reset_internet_suspect("Internet suspect but no hunt running — letting scheduled checks continue")
+            finally:
+                if not resolved:
+                    # Cancelled mid-canary (e.g. the scheduler internet gate
+                    # cancels the sweep): never leave the flag set with
+                    # nobody left to clear it.
+                    self._reset_internet_suspect("Internet check cancelled — resuming checks")
