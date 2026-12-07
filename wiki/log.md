@@ -299,3 +299,45 @@ Append-only журнал **операций вики** (ingest / query / lint), 
 - `_effective_upstream` пишется из фаннела трафика (`_queue_traffic_log`) по
   ok-записям; история — из тика пинга по смене адреса (`record_upstream_switch`).
 - Страницы: [proxy-server](pages/proxy-server.md), [frontend](pages/frontend.md).
+
+## [2026-12-07] ingest | Инцидент: плановые проверки не проверяют на долгоживущем проде
+
+- Симптом пользователя подтверждён прод-доказательствами: `proxy_checks`
+  пуст с момента последнего рестарта; свипы `proxy_check` (183 тыс. адресов)
+  завершаются ровно по `overall_timeout` (4.6 ч) с `0 ok, 0 failed`,
+  `checked=0`; `health_check` — 151 кандидат за 14 с, тоже 0/0;
+  `last_check` у `ok`-прокси протух на 21–53 суток.
+- Установлено: в `_active_checks` ~177 воркеров висят в `connect` с самого
+  старта службы (голый gather без таймаута внутри `async with sem`,
+  `hunt/check_validation.py:160-169`), ещё ~200 не входят в gather;
+  утечка разрешений семафора парализует каждый следующий свип.
+  Кандидаты точек зависания: `wait_closed()` без таймаута (Python 3.10.12),
+  отмена `start_tls`; утечка воркеров при отмене охоты (нет try/finally
+  вокруг `asyncio.wait`, `hunt/check_validation.py:119`); коллизии `wid`
+  между прогонами.
+- Зафиксированы усилители: свип (4.6+ ч) >> интервала (1800 с) и health
+  задраен мьютексом (паузы до 8.7 ч); флаппинг canary (до 242 DOWN/сут)
+  отменяет свипы; пул 183 тыс. при 151 живом, `clear_dead` не в расписании;
+  латентная мина `_auto_pause_if_internet_down` вне цикла охоты
+  (`hunt/hunt_cycle.py:89-108` + `hunt/hunt_control.py:53`).
+- Страница: [incident-checks-stall](pages/incident-checks-stall.md);
+  пункт 7 в [wip](pages/wip.md). Правки кода не вносились.
+
+## [2026-12-07] ingest | Исправление инцидента stalled-checks (4 правки, не коммитится без разрешения)
+
+- `hunt/check_validation.py`: `wait_for` на gather пары проверок
+  (`_check_pair_timeout`); `try/finally` c ограниченным `asyncio.wait`
+  в `_validate_all` — воркеры умирают вместе с прогоном.
+- `hunt/health_check.py`: `_revalidate_one` на ограниченный
+  `_gather_health_results`.
+- `hunt/hunt_cycle.py`: `_auto_pause_if_internet_down` — `_reset_internet_suspect`
+  при отсутствии ханта и при отмене canary-проверки (заложник снят).
+- `hunt/scheduler_guard.py`: ограниченные ожидания в `cancel_all` и
+  `_cancel_check_tasks` — гейт больше не может остановить цикл планировщика.
+- Проверка: ./test.sh 750 passed ×4; тестовый деплой в прод (compare_env
+  --sync ×4). В бою последовательно вскрылись и закрыты: утечка семафора,
+  отравление `_internet_suspect` вне ханта, зависание гейта на неубиваемом
+  воркере. После финального деплоя: история без пропусков, свипы пишут
+  результаты, возобновление после DOWN-флапов автоматическое.
+- Страница: [incident-checks-stall](pages/incident-checks-stall.md),
+  пункт 7 [wip](pages/wip.md).
